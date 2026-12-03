@@ -323,7 +323,10 @@ Actions are used in menus and keyboard/mouse bindings.
 	window size exceeds the output size.
 
 *<action name="GoToDesktop" to="value" wrap="yes" toggle="no" />*
-	Switch to workspace.
+	Switch to workspace on the output nearest to the cursor. If the
+	workspace is already shown on another output, the cursor and focus
+	move to that output instead. A hidden workspace brings its windows
+	along to the output it is shown on.
 
 	*to* The workspace to switch to. Supported values are "current", "last",
 	"left", "right", "left-occupied", "right-occupied" or the full name of a

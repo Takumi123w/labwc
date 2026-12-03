@@ -255,9 +255,8 @@ struct server {
 
 	/* Workspaces */
 	struct {
+		/* Global list; each output shows one, see workspaces.h */
 		struct wl_list all;  /* struct workspace.link */
-		struct workspace *current;
-		struct workspace *last;
 		struct wlr_ext_workspace_manager_v1 *ext_manager;
 		struct wlr_ext_workspace_group_handle_v1 *ext_group;
 		struct {

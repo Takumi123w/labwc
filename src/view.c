@@ -208,7 +208,10 @@ view_matches_query(struct view *view, struct view_query *query)
 
 	if (query->desktop) {
 		const char *view_workspace = view->workspace->name;
-		struct workspace *current = server.workspaces.current;
+		/* "current" is the workspace of the view's monitor */
+		struct workspace *current =
+			output_is_usable(view->output) && view->output->workspace
+				? view->output->workspace : workspaces_current();
 
 		if (!strcasecmp(query->desktop, "other")) {
 			/* "other" means the view is NOT on the current desktop */
@@ -274,7 +277,7 @@ view_matches_criteria(struct view *view, enum lab_view_criteria criteria)
 		return false;
 	}
 	if (criteria & LAB_VIEW_CRITERIA_CURRENT_WORKSPACE) {
-		if (view->workspace != server.workspaces.current) {
+		if (!workspace_is_visible(view->workspace)) {
 			return false;
 		}
 	}
@@ -505,6 +508,7 @@ view_set_output(struct view *view, struct output *output)
 		return;
 	}
 	view->output = output;
+	workspaces_view_sync_output(view);
 	/* Show fullscreen views above top-layer */
 	if (view->fullscreen) {
 		desktop_update_top_layer_visibility();
@@ -574,6 +578,8 @@ view_moved(struct view *view)
 	if (view_is_floating(view)) {
 		view_discover_output(view, NULL);
 	}
+	/* Dragged to another monitor: join the workspace shown there */
+	workspaces_view_sync_output(view);
 	view_update_outputs(view);
 	ssd_update_geometry(view->ssd);
 	cursor_update_focus();
@@ -1610,7 +1616,7 @@ view_move_to_workspace(struct view *view, struct workspace *workspace)
 		view->workspace = workspace;
 		wlr_scene_node_reparent(&view->scene_tree->node,
 			workspace->view_trees[view->layer]);
-		if (workspace != server.workspaces.current) {
+		if (!workspace_is_visible(workspace)) {
 			if (!view->visible_on_all_workspaces) {
 				view_set_suspended(view, true);
 			}
@@ -1821,6 +1827,7 @@ view_adjust_for_layout_change(struct view *view)
 		view_move_resize(view, new_geo);
 	}
 
+	workspaces_view_sync_output(view);
 	view_update_outputs(view);
 	view->adjusting_for_layout_change = false;
 }

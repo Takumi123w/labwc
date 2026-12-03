@@ -1377,20 +1377,22 @@ run_action(struct view *view, struct action *action,
 		 * removed the action during the initial parsing step as it is
 		 * a required argument for both SendToDesktop and GoToDesktop.
 		 */
+		/* Relative to the workspace on the monitor under the cursor */
+		struct workspace *current = workspaces_current();
 		struct workspace *target_workspace = workspaces_find(
-			server.workspaces.current, to, wrap);
+			current, to, wrap);
 		if (action->type == ACTION_TYPE_GO_TO_DESKTOP) {
 			bool toggle = action_get_bool(action, "toggle", false);
-			if (target_workspace == server.workspaces.current
-				&& toggle) {
-				target_workspace = server.workspaces.last;
+			if (target_workspace == current && toggle
+					&& current->output) {
+				target_workspace = current->output->last_workspace;
 			}
 		}
 		if (!target_workspace) {
 			break;
 		}
 		if (action->type == ACTION_TYPE_SEND_TO_DESKTOP) {
-			view_move_to_workspace(view, target_workspace);
+			workspaces_send_view(view, target_workspace);
 			follow = action_get_bool(action, "follow", true);
 
 			/* Ensure that the focus is not on another desktop */
@@ -1399,8 +1401,7 @@ run_action(struct view *view, struct action *action,
 			}
 		}
 		if (follow) {
-			workspaces_switch_to(target_workspace,
-				/*update_focus*/ true);
+			workspaces_go_to(target_workspace);
 		}
 		break;
 	}

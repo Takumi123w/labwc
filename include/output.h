@@ -19,6 +19,11 @@ struct output {
 	struct wlr_scene_tree *session_lock_tree;
 	struct wlr_scene_buffer *workspace_osd;
 
+	/* Workspace shown on this output (NULL while not in the layout) */
+	struct workspace *workspace;
+	/* Previously shown workspace, for GoToDesktop to="last" */
+	struct workspace *last_workspace;
+
 	/* In output-relative scene coordinates */
 	struct wlr_box usable_area;
 

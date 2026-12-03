@@ -37,6 +37,7 @@
 #include "regions.h"
 #include "session-lock.h"
 #include "view.h"
+#include "workspaces.h"
 #include "xwayland.h"
 
 #if WLR_HAS_X11_BACKEND
@@ -306,6 +307,9 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 		output->scene_output = NULL;
 	}
 
+	/* Hide its workspace, keep its windows visible elsewhere */
+	workspaces_output_remove(output);
+
 	wl_list_remove(&output->link);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->destroy.link);
@@ -429,6 +433,9 @@ add_output_to_layout(struct output *output)
 
 	wlr_ext_workspace_group_handle_v1_output_enter(
 		server.workspaces.ext_group, output->wlr_output);
+
+	/* Show a workspace of its own on this output */
+	workspaces_output_add(output);
 
 	/* (Re-)create regions from config */
 	regions_reconfigure_output(output);
@@ -920,6 +927,7 @@ output_config_apply(struct wlr_output_configuration_v1 *config)
 		} else if (was_in_layout) {
 			regions_evacuate_output(output);
 
+			workspaces_output_remove(output);
 			wlr_ext_workspace_group_handle_v1_output_leave(
 				server.workspaces.ext_group, output->wlr_output);
 

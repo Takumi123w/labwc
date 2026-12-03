@@ -609,7 +609,10 @@ extending outward from the snapped edge.
 ## WORKSPACES
 
 *<desktops number=""><names><name>*
-	Define workspaces. A workspace covers all outputs. Workspaces can be
+	Define workspaces. Each output shows its own workspace and a workspace
+	is shown on one output at a time: the first output starts on
+	workspace 1, the second on workspace 2, and so on. If there are more
+	outputs than workspaces, extra workspaces are added. Workspaces can be
 	switched to with GoToDesktop and windows can be moved with
 	SendToDesktop.
 	See labwc-actions(5) for more information about their arguments.

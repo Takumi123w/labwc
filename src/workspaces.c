@@ -5,6 +5,7 @@
 #include <cairo.h>
 #include <pango/pangocairo.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -15,6 +16,7 @@
 #include "common/font.h"
 #include "common/graphic-helpers.h"
 #include "common/list.h"
+#include "common/macros.h"
 #include "common/mem.h"
 #include "common/scene-helpers.h"
 #include "config/rcxml.h"
@@ -61,7 +63,7 @@ parse_workspace_index(const char *name)
 }
 
 static void
-_osd_update(void)
+_osd_update(struct output *output)
 {
 	struct theme *theme = rc.theme;
 
@@ -83,16 +85,15 @@ _osd_update(void)
 	cairo_surface_t *surface;
 	struct workspace *workspace;
 
-	struct output *output;
-	wl_list_for_each(output, &server.outputs, link) {
-		if (!output_is_usable(output)) {
-			continue;
-		}
+	if (!output_is_usable(output) || !output->workspace) {
+		return;
+	}
+	{
 		struct lab_data_buffer *buffer = buffer_create_cairo(width, height,
 			output->wlr_output->scale);
 		if (!buffer) {
 			wlr_log(WLR_ERROR, "Failed to allocate buffer for workspace OSD");
-			continue;
+			return;
 		}
 
 		cairo = cairo_create(buffer->surface);
@@ -115,7 +116,7 @@ _osd_update(void)
 		if (!hide_boxes) {
 			x = (width - marker_width) / 2;
 			wl_list_for_each(workspace, &server.workspaces.all, link) {
-				bool active = workspace == server.workspaces.current;
+				bool active = workspace == output->workspace;
 				set_cairo_color(cairo, rc.theme->osd_label_text_color);
 				struct wlr_fbox fbox = {
 					.x = x,
@@ -141,7 +142,7 @@ _osd_update(void)
 		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
 
 		/* Center workspace indicator on the x axis */
-		int req_width = font_width(&rc.font_osd, server.workspaces.current->name);
+		int req_width = font_width(&rc.font_osd, output->workspace->name);
 		req_width = MIN(req_width, width - 2 * margin);
 		x = (width - req_width) / 2;
 		if (!hide_boxes) {
@@ -154,7 +155,7 @@ _osd_update(void)
 		pango_layout_set_font_description(layout, desc);
 		pango_layout_set_width(layout, req_width * PANGO_SCALE);
 		pango_font_description_free(desc);
-		pango_layout_set_text(layout, server.workspaces.current->name, -1);
+		pango_layout_set_text(layout, output->workspace->name, -1);
 		pango_cairo_show_layout(cairo, layout);
 
 		g_object_unref(layout);
@@ -218,7 +219,7 @@ handle_ext_workspace_commit(struct wl_listener *listener, void *data)
 	wl_list_for_each(req, event->requests, link) {
 		if (req->type == WLR_EXT_WORKSPACE_V1_REQUEST_ACTIVATE) {
 			struct workspace *workspace = req->activate.workspace->data;
-			workspaces_switch_to(workspace, /* update_focus */ true);
+			workspaces_go_to(workspace);
 			wlr_log(WLR_INFO, "activating workspace %s", workspace->name);
 		}
 	}
@@ -357,18 +358,15 @@ _osd_handle_timeout(void *data)
 }
 
 static void
-_osd_show(void)
+_osd_show(struct output *output)
 {
-	if (!rc.workspace_config.popuptime) {
+	if (!rc.workspace_config.popuptime || !output_is_usable(output)) {
 		return;
 	}
 
-	_osd_update();
-	struct output *output;
-	wl_list_for_each(output, &server.outputs, link) {
-		if (output_is_usable(output) && output->workspace_osd) {
-			wlr_scene_node_set_enabled(&output->workspace_osd->node, true);
-		}
+	_osd_update(output);
+	if (output->workspace_osd) {
+		wlr_scene_node_set_enabled(&output->workspace_osd->node, true);
 	}
 	if (keyboard_get_all_modifiers(&server.seat)) {
 		/* Hidden by release of all modifiers */
@@ -404,26 +402,41 @@ workspaces_init(void)
 	wl_list_for_each(conf, &rc.workspace_config.workspaces, link) {
 		add_workspace(conf->name);
 	}
+	/* Workspaces get shown when outputs appear, see workspaces_output_add() */
+}
 
-	/*
-	 * After adding workspaces, check if there is an initial workspace
-	 * selected and set that as the initial workspace.
-	 */
-	char *initial_name = rc.workspace_config.initial_workspace_name;
-	struct workspace *initial = NULL;
+bool
+workspace_is_visible(struct workspace *workspace)
+{
+	return workspace && workspace->output;
+}
+
+static struct output *
+active_output(void)
+{
+	struct output *output = output_nearest_to_cursor();
+	if (output_is_usable(output) && output->workspace) {
+		return output;
+	}
+	wl_list_for_each(output, &server.outputs, link) {
+		if (output_is_usable(output) && output->workspace) {
+			return output;
+		}
+	}
+	return NULL;
+}
+
+struct workspace *
+workspaces_current(void)
+{
+	struct output *output = active_output();
+	if (output) {
+		return output->workspace;
+	}
+	/* No usable output, use the first workspace */
 	struct workspace *first = wl_container_of(
 		server.workspaces.all.next, first, link);
-
-	if (initial_name) {
-		initial = workspace_find_by_name(initial_name);
-	}
-	if (!initial) {
-		initial = first;
-	}
-
-	server.workspaces.current = initial;
-	wlr_scene_node_set_enabled(&initial->tree->node, true);
-	wlr_ext_workspace_handle_v1_set_active(initial->ext_workspace, true);
+	return first;
 }
 
 /*
@@ -431,15 +444,268 @@ workspaces_init(void)
  * See: https://github.com/labwc/labwc/discussions/3747
  */
 static void
-suspend_all_views_on_current_workspace(bool suspended)
+suspend_views_of_workspace(struct workspace *workspace, bool suspended)
 {
 	struct view *view;
-	for_each_view(view, &server.views, LAB_VIEW_CRITERIA_CURRENT_WORKSPACE) {
-		if (view->visible_on_all_workspaces) {
+	wl_list_for_each(view, &server.views, link) {
+		if (view->workspace != workspace || view->visible_on_all_workspaces) {
 			continue;
 		}
 		view_set_suspended(view, suspended);
 	}
+}
+
+/* Move @view to @output, keeping its position relative to the output */
+static void
+relocate_view(struct view *view, struct output *output)
+{
+	if (!output_is_usable(output) || view->output == output) {
+		return;
+	}
+	if (!view_is_floating(view) || !output_is_usable(view->output)) {
+		/* maximized/tiled/fullscreen or unknown origin */
+		view_move_to_output(view, output);
+		return;
+	}
+
+	struct wlr_box from, to;
+	wlr_output_layout_get_box(server.output_layout,
+		view->output->wlr_output, &from);
+	wlr_output_layout_get_box(server.output_layout,
+		output->wlr_output, &to);
+
+	int x = view->pending.x - from.x + to.x;
+	int y = view->pending.y - from.y + to.y;
+
+	/* Keep it on screen if the new output is smaller */
+	x = MIN(x, to.x + to.width - view->pending.width);
+	y = MIN(y, to.y + to.height - view->pending.height);
+	x = MAX(x, to.x);
+	y = MAX(y, to.y);
+
+	view_set_output(view, output);
+	view_move(view, x, y);
+}
+
+/* Show the hidden workspace @workspace on @output (which shows nothing) */
+static void
+show_on_output(struct workspace *workspace, struct output *output)
+{
+	assert(!workspace->output);
+	assert(!output->workspace);
+
+	workspace->output = output;
+	workspace->last_output = output;
+	output->workspace = workspace;
+
+	wlr_scene_node_set_enabled(&workspace->tree->node, true);
+	wlr_ext_workspace_handle_v1_set_active(workspace->ext_workspace, true);
+
+	/* Bring over windows that were left on another output */
+	struct view *view;
+	wl_list_for_each_reverse(view, &server.views, link) {
+		if (view->workspace == workspace && view->output != output) {
+			relocate_view(view, output);
+		}
+	}
+}
+
+static void
+hide(struct workspace *workspace)
+{
+	if (!workspace->output) {
+		return;
+	}
+	workspace->output->workspace = NULL;
+	workspace->output = NULL;
+	wlr_scene_node_set_enabled(&workspace->tree->node, false);
+	wlr_ext_workspace_handle_v1_set_active(workspace->ext_workspace, false);
+}
+
+static struct workspace *
+first_hidden_workspace(void)
+{
+	struct workspace *workspace;
+	wl_list_for_each(workspace, &server.workspaces.all, link) {
+		if (!workspace->output) {
+			return workspace;
+		}
+	}
+	return NULL;
+}
+
+void
+workspaces_output_add(struct output *output)
+{
+	assert(output);
+	if (output->workspace) {
+		return;
+	}
+
+	struct workspace *workspace = NULL;
+
+	/* The very first output starts on <initial> */
+	char *initial_name = rc.workspace_config.initial_workspace_name;
+	if (initial_name && !active_output()) {
+		workspace = workspace_find_by_name(initial_name);
+		if (workspace && workspace->output) {
+			workspace = NULL;
+		}
+	}
+
+	/* Otherwise: first workspace that is not shown anywhere */
+	if (!workspace) {
+		workspace = first_hidden_workspace();
+	}
+
+	/* More outputs than workspaces: add one */
+	if (!workspace) {
+		char name[16];
+		snprintf(name, sizeof(name), "%d",
+			wl_list_length(&server.workspaces.all) + 1);
+		wlr_log(WLR_INFO, "adding workspace %s for output %s",
+			name, output->wlr_output->name);
+		add_workspace(name);
+		workspace = wl_container_of(server.workspaces.all.prev,
+			workspace, link);
+	}
+
+	show_on_output(workspace, output);
+	suspend_views_of_workspace(workspace, false);
+}
+
+void
+workspaces_output_remove(struct output *output)
+{
+	assert(output);
+	struct workspace *workspace = output->workspace;
+
+	/* Forget this output everywhere */
+	struct workspace *iter;
+	wl_list_for_each(iter, &server.workspaces.all, link) {
+		if (iter->last_output == output) {
+			iter->last_output = NULL;
+		}
+	}
+	output->last_workspace = NULL;
+
+	if (!workspace) {
+		return;
+	}
+	hide(workspace);
+	workspace->last_output = NULL;
+
+	/* Keep the windows that were on screen visible on another output */
+	struct output *other = active_output();
+	if (other && other != output) {
+		struct view *view;
+		wl_list_for_each_reverse(view, &server.views, link) {
+			if (view->workspace == workspace) {
+				view_move_to_workspace(view, other->workspace);
+			}
+		}
+	} else {
+		suspend_views_of_workspace(workspace, true);
+	}
+
+	if (output->workspace_osd) {
+		wlr_scene_node_set_enabled(&output->workspace_osd->node, false);
+	}
+}
+
+void
+workspaces_view_sync_output(struct view *view)
+{
+	assert(view);
+	if (!workspace_is_visible(view->workspace)
+			|| !output_is_usable(view->output)
+			|| !view->output->workspace) {
+		return;
+	}
+	if (view->output->workspace != view->workspace) {
+		view_move_to_workspace(view, view->output->workspace);
+	}
+}
+
+/* Replace whatever @output shows by the hidden workspace @target */
+static void
+switch_on_output(struct workspace *target, struct output *output,
+		bool update_focus)
+{
+	assert(target && !target->output);
+	assert(output_is_usable(output));
+	struct workspace *old = output->workspace;
+
+	if (old) {
+		suspend_views_of_workspace(old, true);
+		hide(old);
+		output->last_workspace = old;
+	}
+
+	show_on_output(target, output);
+
+	if (old) {
+		/*
+		 * Move Omnipresent views of this output to the new workspace.
+		 * Not using for_each_view() since it skips views that
+		 * view_is_focusable() returns false (e.g. Conky).
+		 */
+		struct view *view;
+		wl_list_for_each_reverse(view, &server.views, link) {
+			if (view->visible_on_all_workspaces
+					&& view->workspace == old) {
+				view_move_to_workspace(view, target);
+			}
+		}
+
+		struct view *grabbed_view = server.grabbed_view;
+		if (grabbed_view && !server.seat.drag.active
+				&& grabbed_view->workspace == old) {
+			view_move_to_workspace(grabbed_view, target);
+		}
+	}
+
+	/*
+	 * Make sure we are focusing what the user sees. Only refocus if
+	 * the focus is not already on an omnipresent view.
+	 */
+	if (update_focus) {
+		struct view *active_view = server.active_view;
+		if (!(active_view && active_view->visible_on_all_workspaces)) {
+			/* Prefer the topmost view on this output */
+			struct view *topmost = NULL;
+			struct view *view;
+			for_each_view(view, &server.views,
+					LAB_VIEW_CRITERIA_CURRENT_WORKSPACE) {
+				if (!view->minimized && view->workspace == target) {
+					topmost = view;
+					break;
+				}
+			}
+			if (topmost) {
+				desktop_focus_view(topmost, /*raise*/ true);
+			} else if (!active_view
+					|| !workspace_is_visible(active_view->workspace)) {
+				desktop_focus_topmost_view();
+			}
+		}
+	}
+
+	/* And finally show the OSD */
+	_osd_show(output);
+
+	/*
+	 * Make sure we are not carrying around a
+	 * cursor image from the previous desktop
+	 */
+	cursor_update_focus();
+
+	/* Ensure that only currently visible fullscreen windows hide the top layer */
+	desktop_update_top_layer_visibility();
+
+	suspend_views_of_workspace(target, false);
+
+	show_desktop_reset();
 }
 
 /*
@@ -451,73 +717,45 @@ void
 workspaces_switch_to(struct workspace *target, bool update_focus)
 {
 	assert(target);
-	if (target == server.workspaces.current) {
+	if (workspace_is_visible(target)) {
 		return;
 	}
-
-	suspend_all_views_on_current_workspace(true);
-
-	/* Disable the old workspace */
-	wlr_scene_node_set_enabled(
-		&server.workspaces.current->tree->node, false);
-
-	wlr_ext_workspace_handle_v1_set_active(
-		server.workspaces.current->ext_workspace, false);
-
-	/*
-	 * Move Omnipresent views to new workspace.
-	 * Not using for_each_view() since it skips views that
-	 * view_is_focusable() returns false (e.g. Conky).
-	 */
-	struct view *view;
-	wl_list_for_each_reverse(view, &server.views, link) {
-		if (view->visible_on_all_workspaces) {
-			view_move_to_workspace(view, target);
-		}
+	struct output *output = target->last_output;
+	if (!output_is_usable(output)) {
+		output = active_output();
 	}
-
-	/* Enable the new workspace */
-	wlr_scene_node_set_enabled(&target->tree->node, true);
-
-	/* Save the last visited workspace */
-	server.workspaces.last = server.workspaces.current;
-
-	/* Make sure new views will spawn on the new workspace */
-	server.workspaces.current = target;
-
-	struct view *grabbed_view = server.grabbed_view;
-	if (grabbed_view && !server.seat.drag.active) {
-		view_move_to_workspace(grabbed_view, target);
+	if (!output) {
+		return;
 	}
+	switch_on_output(target, output, update_focus);
+}
 
-	/*
-	 * Make sure we are focusing what the user sees. Only refocus if
-	 * the focus is not already on an omnipresent view.
-	 */
-	if (update_focus) {
-		struct view *active_view = server.active_view;
-		if (!(active_view && active_view->visible_on_all_workspaces)) {
-			desktop_focus_topmost_view();
-		}
+void
+workspaces_go_to(struct workspace *target)
+{
+	assert(target);
+	struct output *output = active_output();
+	if (!output || target == output->workspace) {
+		return;
 	}
+	if (workspace_is_visible(target)) {
+		/* Already on another monitor: go there */
+		desktop_focus_output(target->output);
+		_osd_show(target->output);
+		return;
+	}
+	switch_on_output(target, output, /*update_focus*/ true);
+}
 
-	/* And finally show the OSD */
-	_osd_show();
-
-	/*
-	 * Make sure we are not carrying around a
-	 * cursor image from the previous desktop
-	 */
-	cursor_update_focus();
-
-	/* Ensure that only currently visible fullscreen windows hide the top layer */
-	desktop_update_top_layer_visibility();
-
-	wlr_ext_workspace_handle_v1_set_active(target->ext_workspace, true);
-
-	suspend_all_views_on_current_workspace(false);
-
-	show_desktop_reset();
+void
+workspaces_send_view(struct view *view, struct workspace *target)
+{
+	assert(view);
+	assert(target);
+	view_move_to_workspace(view, target);
+	if (workspace_is_visible(target) && view->output != target->output) {
+		relocate_view(view, target->output);
+	}
 }
 
 void
@@ -550,7 +788,7 @@ workspaces_find(struct workspace *anchor, const char *name, bool wrap)
 	if (!strcasecmp(name, "current")) {
 		return anchor;
 	} else if (!strcasecmp(name, "last")) {
-		return server.workspaces.last;
+		return anchor->output ? anchor->output->last_workspace : NULL;
 	} else if (!strcasecmp(name, "left")) {
 		return get_prev(anchor, workspaces, wrap);
 	} else if (!strcasecmp(name, "right")) {
@@ -617,30 +855,57 @@ workspaces_reconfigure(void)
 	overlay_finish(&server.seat);
 	struct workspace *first_workspace =
 		wl_container_of(server.workspaces.all.next, first_workspace, link);
+	struct wl_list *first_removed = workspace_link;
 
 	while (workspace_link != &server.workspaces.all) {
 		struct workspace *workspace = wl_container_of(
 			workspace_link, workspace, link);
+		workspace_link = workspace_link->next;
+
+		struct output *output = workspace->output;
+		if (output) {
+			/* Find a hidden workspace that is kept */
+			struct workspace *replacement = NULL;
+			struct workspace *iter;
+			wl_list_for_each(iter, &server.workspaces.all, link) {
+				if (&iter->link == first_removed) {
+					break;
+				}
+				if (!iter->output) {
+					replacement = iter;
+					break;
+				}
+			}
+			if (!replacement) {
+				/* Needed to have one workspace per output */
+				wlr_log(WLR_INFO, "keeping workspace \"%s\" "
+					"for output %s", workspace->name,
+					output->wlr_output->name);
+				continue;
+			}
+			switch_on_output(replacement, output,
+				/* update_focus */ true);
+		}
 
 		wlr_log(WLR_DEBUG, "Destroying workspace \"%s\"",
 			workspace->name);
 
+		struct workspace *target = output ? output->workspace
+			: first_workspace;
 		struct view *view;
 		wl_list_for_each(view, &server.views, link) {
 			if (view->workspace == workspace) {
-				view_move_to_workspace(view, first_workspace);
+				workspaces_send_view(view, target);
 			}
 		}
 
-		if (server.workspaces.current == workspace) {
-			workspaces_switch_to(first_workspace,
-				/* update_focus */ true);
-		}
-		if (server.workspaces.last == workspace) {
-			server.workspaces.last = first_workspace;
+		struct output *o;
+		wl_list_for_each(o, &server.outputs, link) {
+			if (o->last_workspace == workspace) {
+				o->last_workspace = NULL;
+			}
 		}
 
-		workspace_link = workspace_link->next;
 		destroy_workspace(workspace);
 	}
 }
